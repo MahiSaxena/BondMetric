@@ -224,8 +224,8 @@ def validate_instruments_df(df: pd.DataFrame) -> pd.DataFrame:
     out["seniority"] = out["seniority"].fillna("Senior Unsecured").astype(str).str.strip()
     out.loc[~out["seniority"].isin(SENIORITY_LEVELS), "seniority"] = "Senior Unsecured"
 
-    out["is_secured"] = out["is_secured"].fillna(False).astype(bool)
-    out["is_amortizing"] = out["is_amortizing"].fillna(False).astype(bool)
+    out["is_secured"] = out["is_secured"].map(lambda x: bool(x) if pd.notna(x) else False).astype(bool)
+    out["is_amortizing"] = out["is_amortizing"].map(lambda x: bool(x) if pd.notna(x) else False).astype(bool)
     out["amortization_rate"] = out["amortization_rate"].fillna(0.0)
 
     # Derive days_since_last_trade if last_trade_date is given and days_since_last_trade is missing

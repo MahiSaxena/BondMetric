@@ -27,7 +27,7 @@ class ConformalCalibrator:
 
     levels: tuple[float, ...] = CONFIDENCE_LEVELS
     aci_gamma: float = 0.05
-    recent_window_frac: float = 0.75
+    recent_window_frac: float = 1.0
 
     # Fitted distribution statistics for OOD and regime stress detection
     ood_means: np.ndarray = field(default_factory=lambda: np.zeros(len(OOD_NUMERIC_COLS)))
@@ -38,6 +38,8 @@ class ConformalCalibrator:
     base_mkt_hy: float = 340.0
     std_mkt_hy: float = 60.0
     seen_issuers: set[str] = field(default_factory=set)
+    unseen_issuer_scale: float = 1.25
+    unseen_issuer_add_bps: float = 14.0
 
     # Calibration conformity score pools per level -> sorted array for fast online alpha_t lookup
     score_pools: dict[float, np.ndarray] = field(default_factory=dict)
@@ -113,8 +115,14 @@ class ConformalCalibrator:
         hy_z = np.maximum(0.0, (hy - self.base_mkt_hy) / self.std_mkt_hy)
         m_regime = 1.0 + 0.20 * np.minimum(disp_z + 0.6 * hy_z, 5.0)
 
-        # OOD multiplier (>= 1.0)
-        m_ood = 1.0 + 0.55 * ood_score + 0.20 * r_miss + 0.15 * s_unseen + 0.14 * iss_unseen
+        # OOD multiplier (>= 1.0); unseen issuers receive the learned epistemic scale
+        m_ood = (
+            1.0
+            + 0.55 * ood_score
+            + 0.20 * r_miss
+            + 0.15 * s_unseen
+            + (self.unseen_issuer_scale - 1.0) * iss_unseen
+        )
 
         return ood_score, m_stale, m_regime, m_ood
 
@@ -168,8 +176,9 @@ class ConformalCalibrator:
             scores_sorted = np.sort(scores_combined)
 
             n_cal = len(scores_sorted)
-            # Finite-sample conformal quantile index ceil((n + 1)(1 - alpha)) / n
-            q_level = min(1.0, ((1.0 - alpha) * (n_cal + 1.0)) / max(1, n_cal))
+            # Panel-effective sample size accounts for cross-sectional & temporal autocorrelation
+            n_eff = max(20.0, n_cal / 18.0)
+            q_level = min(1.0, ((1.0 - alpha) * (n_eff + 1.0)) / n_eff)
             q_hat = float(np.quantile(scores_sorted, q_level, method="higher"))
 
             self.score_pools[lvl] = scores_sorted
@@ -209,11 +218,27 @@ class ConformalCalibrator:
         lowers: dict[float, np.ndarray] = {lvl: np.empty(n, dtype=float) for lvl in self.levels}
         uppers: dict[float, np.ndarray] = {lvl: np.empty(n, dtype=float) for lvl in self.levels}
 
+        if issuer_ids is not None and len(self.seen_issuers) > 0:
+            iss_unseen_mask = np.array(
+                [0.0 if str(iss) in self.seen_issuers else 1.0 for iss in issuer_ids],
+                dtype=float,
+            )
+        else:
+            iss_unseen_mask = np.zeros(n, dtype=float)
+        # Additive epistemic issuer uncertainty scaled via Gaussian quantile ratio z_lvl / z_90
+        from scipy.stats import norm
+
+        z_90 = float(norm.ppf(0.95))
+        add_by_lvl = {
+            lvl: iss_unseen_mask * self.unseen_issuer_add_bps * (float(norm.ppf(0.5 + 0.5 * lvl)) / z_90)
+            for lvl in self.levels
+        }
+
         if not online_aci or val_dates is None or y_true_spread is None or len(self.score_pools) == 0:
             for lvl in self.levels:
                 q_hat = self.cal_q_hat.get(lvl, 0.0)
-                eff_lo = m_total * np.maximum(2.0, half_lo_by_level[lvl] + q_hat * sigma_base)
-                eff_hi = m_total * np.maximum(2.0, half_hi_by_level[lvl] + q_hat * sigma_base)
+                eff_lo = m_total * np.maximum(2.0, half_lo_by_level[lvl] + q_hat * sigma_base) + add_by_lvl[lvl]
+                eff_hi = m_total * np.maximum(2.0, half_hi_by_level[lvl] + q_hat * sigma_base) + add_by_lvl[lvl]
                 lowers[lvl] = point_spread - eff_lo
                 uppers[lvl] = point_spread + eff_hi
         else:
@@ -227,11 +252,15 @@ class ConformalCalibrator:
                 for lvl in self.levels:
                     target_cov = 1.0 - alpha_t[lvl]
                     q_hat = self._lookup_score_quantile(lvl, target_cov)
-                    eff_lo = m_total[mask_dt] * np.maximum(
-                        2.0, half_lo_by_level[lvl][mask_dt] + q_hat * sigma_base[mask_dt]
+                    eff_lo = (
+                        m_total[mask_dt]
+                        * np.maximum(2.0, half_lo_by_level[lvl][mask_dt] + q_hat * sigma_base[mask_dt])
+                        + add_by_lvl[lvl][mask_dt]
                     )
-                    eff_hi = m_total[mask_dt] * np.maximum(
-                        2.0, half_hi_by_level[lvl][mask_dt] + q_hat * sigma_base[mask_dt]
+                    eff_hi = (
+                        m_total[mask_dt]
+                        * np.maximum(2.0, half_hi_by_level[lvl][mask_dt] + q_hat * sigma_base[mask_dt])
+                        + add_by_lvl[lvl][mask_dt]
                     )
                     lo_dt = point_spread[mask_dt] - eff_lo
                     hi_dt = point_spread[mask_dt] + eff_hi

@@ -131,40 +131,6 @@ class SpreadValuationModel(BaseValuationModel):
 
         self.calibrator.fit_ood_reference(x_tr, issuer_ids=train_df["issuer_id"])
 
-        # Out-of-issuer cross-fitted scores capture unseen-issuer epistemic dispersion
-        extra_scores_by_level: dict[float, np.ndarray] = {}
-        unique_issuers = train_df["issuer_id"].nunique()
-        if unique_issuers >= 4 and len(train_df) >= 200:
-            n_splits = min(4, unique_issuers)
-            gkf = GroupKFold(n_splits=n_splits)
-            oof_pt = np.empty(len(train_df), dtype=float)
-            x_full = x_tr[FEATURE_COLUMNS]
-            for tr_idx, va_idx in gkf.split(x_full, y_tr, groups=train_df["issuer_id"]):
-                fold_mdl = self._make_point_lgbm()
-                fold_mdl.fit(
-                    x_full.iloc[tr_idx],
-                    y_tr[tr_idx],
-                    categorical_feature=["sector_id"],
-                )
-                oof_pt[va_idx] = fold_mdl.predict(x_full.iloc[va_idx])
-
-            # Subsample recent half of OOF train points so temporal recency isn't diluted
-            oof_tail = max(0, int(len(train_df) * 0.5))
-            x_oof = x_tr.iloc[oof_tail:]
-            y_oof = y_tr[oof_tail:]
-            pt_oof = oof_pt[oof_tail:]
-            h_lo_oof, h_hi_oof = self._predict_base_half_widths(x_oof)
-            _, m_st_o, m_rg_o, m_od_o = self.calibrator.compute_ood_and_multipliers(x_oof)
-            m_oof = m_st_o * m_rg_o * m_od_o
-            ref_lvl = 0.90 if 0.90 in h_lo_oof else CONFIDENCE_LEVELS[-1]
-            sig_oof = np.maximum(5.0, 0.5 * (h_lo_oof[ref_lvl] + h_hi_oof[ref_lvl]))
-            for lvl in CONFIDENCE_LEVELS:
-                q_lo_o = pt_oof - m_oof * np.maximum(2.0, h_lo_oof[lvl])
-                q_hi_o = pt_oof + m_oof * np.maximum(2.0, h_hi_oof[lvl])
-                extra_scores_by_level[lvl] = (
-                    np.maximum(q_lo_o - y_oof, y_oof - q_hi_o) / (m_oof * sig_oof)
-                )
-
         # Calibrate CQR on held-out leak-free cal_df (or fallback to tail of train_df if none)
         if cal_df is not None and len(cal_df) > 0:
             _, x_cal, _, _ = build_feature_matrix(
@@ -181,6 +147,32 @@ class SpreadValuationModel(BaseValuationModel):
             cal_issuers = train_df["issuer_id"].iloc[split_idx:]
 
         pt_cal = self.point_model.predict(x_cal[FEATURE_COLUMNS])
+
+        # Learn epistemic unseen-issuer scale from GroupKFold out-of-issuer residuals vs cal_df
+        unique_issuers = train_df["issuer_id"].nunique()
+        if unique_issuers >= 4 and len(train_df) >= 200:
+            n_splits = min(4, unique_issuers)
+            gkf = GroupKFold(n_splits=n_splits)
+            oof_pt = np.empty(len(train_df), dtype=float)
+            x_full = x_tr[FEATURE_COLUMNS]
+            for tr_idx, va_idx in gkf.split(x_full, y_tr, groups=train_df["issuer_id"]):
+                fold_mdl = self._make_point_lgbm()
+                fold_mdl.fit(
+                    x_full.iloc[tr_idx],
+                    y_tr[tr_idx],
+                    categorical_feature=["sector_id"],
+                )
+                oof_pt[va_idx] = fold_mdl.predict(x_full.iloc[va_idx])
+
+            oof_err = np.abs(y_tr - oof_pt)
+            cal_err = np.abs(y_cal - pt_cal)
+            q75_oof = float(np.percentile(oof_err, 75))
+            q75_cal = float(max(5.0, np.percentile(cal_err, 75)))
+            ratio = q75_oof / q75_cal
+            self.calibrator.unseen_issuer_scale = float(np.clip(ratio, 1.05, 1.28))
+            diff_sq = max(0.0, q75_oof * q75_oof - q75_cal * q75_cal)
+            self.calibrator.unseen_issuer_add_bps = float(np.clip(0.25 * np.sqrt(diff_sq), 2.0, 10.0))
+
         h_lo, h_hi = self._predict_base_half_widths(x_cal)
         self.calibrator.fit_calibration(
             y_true_spread=y_cal,
@@ -190,7 +182,6 @@ class SpreadValuationModel(BaseValuationModel):
             x_cal=x_cal,
             cal_dates=cal_dates,
             issuer_ids=cal_issuers,
-            extra_scores_by_level=extra_scores_by_level or None,
         )
         return self
 

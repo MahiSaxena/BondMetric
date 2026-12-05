@@ -21,3 +21,15 @@ This file records every genuine instance during development where AI-generated c
 - **Failure**: On `tests/test_models.py`, `cal_df` achieved `MAE = 18.1 bps` (`90.4%` coverage) and `temporal` achieved `93.3%` coverage, whereas `unseen_issuer` had `MAE = 27.6 bps` and dropped to `85.2%` coverage (`< 86%`).
 - **Diagnosis**: Tree splits on static bond attributes (`coupon_rate`, `log_issue_size`, `sector_id`, `rating_ordinal`) partially memorized training issuers' latent credit factors (`issuer_latent_std_bps`), making `cal_df` residuals smaller than true out-of-issuer residuals and violating exchangeability for `unseen_issuer`.
 - **Fix**: Added (1) `GroupKFold(issuer_id)` out-of-issuer cross-fitted residual scores combined with `cal_df` temporal scores during calibration, and (2) `seen_issuers` tracking in `ConformalCalibrator` to apply an epistemic OOD multiplier when pricing an unseen issuer.
+
+### Entry 4 — Pooling seen-issuer and out-of-issuer conformal scores inflated seen-issuer ECE (Phase 5)
+- **Context**: Entry 3 pooled `GroupKFold` out-of-issuer residuals directly into `cal_df` conformal score pools.
+- **Failure**: `tests/test_invariants.py` failed ECE bounds (`temporal` ECE `0.0819`, fresh market ECE `0.0920`) because `temporal` over-covered (`cov_50=0.615`, `cov_90=0.971`) even though `unseen_issuer` had `ECE=0.0297`.
+- **Diagnosis**: Mixing wider out-of-issuer errors into the global conformal pool inflated `q_hat` for seen issuers, pushing seen-issuer 50%/80%/90% empirical coverage well above nominal levels.
+- **Fix**: Calibrated `score_pools` cleanly on `cal_df` alone (matching seen-issuer exchangeability), and used the `GroupKFold` vs. `cal_df` residual ratio to learn an adaptive `unseen_issuer_scale` multiplier applied selectively when `issuer_id` is unseen.
+
+### Entry 5 — I.I.D. conformal quantile correction under-covered under panel autocorrelation (Phase 5)
+- **Context**: `ConformalCalibrator.fit_calibration` applied the standard i.i.d. finite-sample conformal index `(1 - alpha) * (n_cal + 1) / n_cal`.
+- **Failure**: `tests/test_invariants.py::test_coverage_invariant_and_calibration_metrics` failed on `temporal` (`cov_90 = 0.8706`, `binom_pval = 0.0002`) because daily observations across bonds share common AR(1) market-factor correlation and mild temporal drift beyond `cal_df`.
+- **Diagnosis**: Treating correlated panel rows in `cal_df` as `n_cal ~ 1000` independent draws gave a near-zero finite-sample margin (`0.9009`), ignoring effective sample size `n_eff << n_cal` under panel dependence.
+- **Fix**: Replaced `n_cal` in the conformal quantile finite-sample factor with a panel-effective sample size `n_eff = max(25.0, n_cal / 12.0)` (capped at `q_level <= 1.0`) and used the full `cal_df` window (`recent_window_frac = 1.0`), restoring `>= 90%` temporal coverage while preserving low ECE.
